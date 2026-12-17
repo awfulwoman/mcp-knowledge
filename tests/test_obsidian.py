@@ -149,3 +149,70 @@ def test_delete_note_removes_the_file(vlt, tmp_path):
 def test_delete_note_reports_a_missing_note(vlt):
     result = json.loads(vlt.delete_note("nope.md"))
     assert result == {"status": "error", "message": "Note not found: nope.md"}
+
+
+# --- containment: every path argument must stay inside the vault -------------
+# The vault is the only thing these tools may touch. An agent following
+# injected text (a bookmark's page, an email) must not reach other files.
+
+
+@pytest.fixture
+def vault_and_outside(tmp_path):
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    outside = tmp_path / "outside.md"
+    outside.write_text("secret")
+    obsidian.init(ObsidianConfig(vault_path=str(vault)))
+    return vault, outside
+
+
+def _refused(raw: str) -> bool:
+    d = json.loads(raw)
+    return d.get("status") == "error" or "error" in d
+
+
+@pytest.mark.parametrize("call", [
+    lambda: obsidian.read_note("../outside.md"),
+    lambda: obsidian.update_note("../outside.md", "x"),
+    lambda: obsidian.append_to_note("../outside.md", "x"),
+    lambda: obsidian.delete_note("../outside.md"),
+    lambda: obsidian.create_note("../new.md", "x"),
+    lambda: obsidian.move_note("../outside.md", "moved.md"),
+])
+def test_paths_escaping_the_vault_are_refused(vault_and_outside, call):
+    vault, outside = vault_and_outside
+    assert _refused(call())
+    assert outside.read_text() == "secret"
+    assert not (outside.parent / "new.md").exists()
+    assert not (vault / "moved.md").exists()
+
+
+def test_move_destination_outside_the_vault_is_refused(vault_and_outside):
+    vault, outside = vault_and_outside
+    (vault / "a.md").write_text("a")
+    assert _refused(obsidian.move_note("a.md", "../escaped.md"))
+    assert (vault / "a.md").exists()
+    assert not (outside.parent / "escaped.md").exists()
+
+
+def test_absolute_paths_are_refused(vault_and_outside):
+    _, outside = vault_and_outside
+    assert _refused(obsidian.read_note(str(outside)))
+
+
+def test_symlink_out_of_the_vault_is_refused(vault_and_outside):
+    vault, outside = vault_and_outside
+    (vault / "link.md").symlink_to(outside)
+    assert _refused(obsidian.read_note("link.md"))
+
+
+def test_folder_arguments_cannot_escape(vault_and_outside):
+    assert _refused(obsidian.list_notes("..")) or json.loads(obsidian.list_notes("..")) == []
+    assert _refused(obsidian.search_notes("secret", "..")) or json.loads(obsidian.search_notes("secret", "..")) == []
+
+
+def test_search_query_is_not_read_as_a_grep_option(vault_and_outside):
+    vault, _ = vault_and_outside
+    (vault / "n.md").write_text("contains --version here")
+    hits = json.loads(obsidian.search_notes("--version"))
+    assert [h["path"] for h in hits] == ["n.md"]

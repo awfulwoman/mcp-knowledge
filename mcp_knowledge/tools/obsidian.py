@@ -22,17 +22,38 @@ def _rel(path: Path) -> str:
     return str(path.relative_to(_vault()))
 
 
+def _inside(path: str) -> Path | None:
+    """The vault path for `path`, or None when it would leave the vault.
+
+    Resolves `..`, absolute paths and symlinks before checking, so no form of
+    the argument reaches a file outside the vault. Callers are agents, which
+    can be steered by text they read (a bookmarked page, an email); the vault
+    is the only thing these tools may touch."""
+    vault = _vault()
+    candidate = vault / path
+    if not candidate.resolve().is_relative_to(vault.resolve()):
+        return None
+    return candidate
+
+
+def _outside(path: str) -> str:
+    return json.dumps({"status": "error", "message": f"Path is outside the vault: {path}"})
+
+
 def list_notes(folder: str = "") -> str:
     """List all notes (.md files) in the Obsidian vault, optionally filtered to a subfolder. Returns relative paths."""
-    base = _vault()
-    search_root = base / folder if folder else base
+    search_root = _inside(folder)
+    if search_root is None:
+        return _outside(folder)
     notes = sorted(p for p in search_root.rglob("*.md") if not any(part.startswith(".") for part in p.parts))
     return json.dumps([_rel(p) for p in notes])
 
 
 def read_note(path: str) -> str:
     """Read the full content of a note. path is relative to the vault root (e.g. 'Projects/MyNote.md')."""
-    note = _vault() / path
+    note = _inside(path)
+    if note is None:
+        return json.dumps({"error": f"Path is outside the vault: {path}"})
     if not note.exists():
         return json.dumps({"error": f"Note not found: {path}"})
     return json.dumps({"path": path, "content": note.read_text(encoding="utf-8")})
@@ -40,12 +61,13 @@ def read_note(path: str) -> str:
 
 def search_notes(query: str, folder: str = "") -> str:
     """Search notes by content or title. Returns matching note paths and the line containing the match."""
-    vault = _vault()
-    search_root = vault / folder if folder else vault
+    search_root = _inside(folder)
+    if search_root is None:
+        return _outside(folder)
 
     try:
         result = subprocess.run(
-            ["grep", "-r", "-i", "-l", "--include=*.md", query, str(search_root)],
+            ["grep", "-r", "-i", "-l", "--include=*.md", "-e", query, "--", str(search_root)],
             capture_output=True,
             text=True,
         )
@@ -81,7 +103,9 @@ def search_notes(query: str, folder: str = "") -> str:
 
 def create_note(path: str, content: str) -> str:
     """Create a new note. path is relative to the vault root. Parent directories are created automatically. Fails if note already exists."""
-    note = _vault() / path
+    note = _inside(path)
+    if note is None:
+        return _outside(path)
     if note.exists():
         return json.dumps({"status": "error", "message": f"Note already exists: {path}. Use update_note to overwrite."})
     note.parent.mkdir(parents=True, exist_ok=True)
@@ -91,7 +115,9 @@ def create_note(path: str, content: str) -> str:
 
 def update_note(path: str, content: str) -> str:
     """Overwrite the content of an existing note. path is relative to the vault root."""
-    note = _vault() / path
+    note = _inside(path)
+    if note is None:
+        return _outside(path)
     if not note.exists():
         return json.dumps({"status": "error", "message": f"Note not found: {path}. Use create_note to create it."})
     note.write_text(content, encoding="utf-8")
@@ -100,7 +126,9 @@ def update_note(path: str, content: str) -> str:
 
 def append_to_note(path: str, content: str) -> str:
     """Append text to an existing note. Creates the note if it doesn't exist. A newline is added before the appended content."""
-    note = _vault() / path
+    note = _inside(path)
+    if note is None:
+        return _outside(path)
     note.parent.mkdir(parents=True, exist_ok=True)
     existing = note.read_text(encoding="utf-8") if note.exists() else ""
     separator = "\n" if existing and not existing.endswith("\n") else ""
@@ -110,8 +138,12 @@ def append_to_note(path: str, content: str) -> str:
 
 def move_note(source_path: str, dest_path: str) -> str:
     """Move or rename a note. Both paths are relative to the vault root."""
-    src = _vault() / source_path
-    dst = _vault() / dest_path
+    src = _inside(source_path)
+    if src is None:
+        return _outside(source_path)
+    dst = _inside(dest_path)
+    if dst is None:
+        return _outside(dest_path)
     if not src.exists():
         return json.dumps({"status": "error", "message": f"Source not found: {source_path}"})
     if dst.exists():
@@ -123,7 +155,9 @@ def move_note(source_path: str, dest_path: str) -> str:
 
 def delete_note(path: str) -> str:
     """Delete a note permanently. path is relative to the vault root."""
-    note = _vault() / path
+    note = _inside(path)
+    if note is None:
+        return _outside(path)
     if not note.exists():
         return json.dumps({"status": "error", "message": f"Note not found: {path}"})
     note.unlink()
